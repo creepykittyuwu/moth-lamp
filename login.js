@@ -1,13 +1,14 @@
 'use strict';
 const $=id=>document.getElementById(id), root=new URL('./',location.href), REPO='creepykittyuwu/moth-tea', CONFIG='wardrobe.creepykittyuwu.moth-tea.sessionConfig', REMEMBER='wardrobe.creepykittyuwu.moth-tea.remember.v1';
-let token='', sid='', worker=null, busy=false;
+let kept=false, token='', sid='', worker=null, busy=false;
 function status(s){$('status').textContent=s}
 function savedKey(){try{return localStorage.getItem(REMEMBER)||''}catch{return ''}}
 function rememberKey(t){try{localStorage.setItem(REMEMBER,t);return localStorage.getItem(REMEMBER)===t}catch{return false}}
-function forgetKey(){try{localStorage.removeItem(REMEMBER);return !localStorage.getItem(REMEMBER)}catch{return false}}
+function wipeStore(){try{globalThis.caches?.keys().then(k=>k.forEach(n=>n.startsWith('moth-lamp-store.')&&caches.delete(n))).catch(()=>{})}catch{}}
+function forgetKey(){wipeStore();try{localStorage.removeItem(REMEMBER);return !localStorage.getItem(REMEMBER)}catch{return false}}
 function syncRemember(){const saved=!!savedKey();$('forget').hidden=!saved;if(saved)$('remember').checked=true}
 function authHeaders(t){return {Authorization:'Bearer '+t,Accept:'application/vnd.github.raw+json'}}
-function supply(e){if(e.data?.type==='kiss-token-request'&&e.data.sid===sid&&token&&e.ports[0])e.ports[0].postMessage({token})}
+function supply(e){if(e.data?.type==='kiss-token-request'&&e.data.sid===sid&&token&&e.ports[0])e.ports[0].postMessage({token,keep:kept})}
 navigator.serviceWorker?.addEventListener('message',supply);
 $('nielle').addEventListener('error',()=>{$('nielle').hidden=true;$('nielle').parentElement.classList.add('noart')});
 document.querySelector('.couple').addEventListener('error',e=>e.currentTarget.hidden=true);
@@ -20,9 +21,9 @@ async function check(t){
 async function register(){if(!navigator.serviceWorker)throw Error('Для входа нужен современный браузер и HTTPS.');await navigator.serviceWorker.register(new URL('sw.js',root),{scope:root.pathname});const ready=await navigator.serviceWorker.ready;return ready.active}
 function endSession(){if(sid)worker?.postMessage({type:'kiss-end',sid});token='';sid='';try{sessionStorage.removeItem(CONFIG)}catch{}}
 async function open(t,keep){
- const [,readyWorker]=await Promise.all([check(t),register()]);worker=readyWorker;sid=crypto.randomUUID();token=t;
+ const [,readyWorker]=await Promise.all([check(t),register()]);worker=readyWorker;sid=crypto.randomUUID();token=t;kept=!!keep;
  sessionStorage.setItem(CONFIG,JSON.stringify({u:'creepykittyuwu',r:'moth-tea',t}));
- const mc=new MessageChannel();await new Promise((resolve,reject)=>{const timeout=setTimeout(()=>{mc.port1.close();reject(Error('Не удалось открыть защищённый сеанс'))},8000);mc.port1.onmessage=e=>{clearTimeout(timeout);mc.port1.close();e.data?.ok?resolve():reject(Error('Ошибка сеанса'))};worker.postMessage({type:'kiss-start',sid,token:t},[mc.port2])});
+ const mc=new MessageChannel();await new Promise((resolve,reject)=>{const timeout=setTimeout(()=>{mc.port1.close();reject(Error('Не удалось открыть защищённый сеанс'))},8000);mc.port1.onmessage=e=>{clearTimeout(timeout);mc.port1.close();e.data?.ok?resolve():reject(Error('Ошибка сеанса'))};worker.postMessage({type:'kiss-start',sid,token:t,keep:kept},[mc.port2])});
  if(keep&&!rememberKey(t))alert('Вход выполнен, но браузер не разрешил сохранить ключ. В следующий раз его придётся ввести заново.');
  if(!keep&&!forgetKey())alert('Не удалось удалить ранее сохранённый ключ. При необходимости очисти данные сайта в браузере.');
  $('app').src=new URL('app/'+sid+'/index.html',root).href;$('login').hidden=true;$('workspace').hidden=false;$('token').value='';$('token').type='password';$('reveal').setAttribute('aria-label','Показать ключ');status('');syncRemember()
