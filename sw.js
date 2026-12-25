@@ -4,7 +4,9 @@ const sessions=new Map(), pending=new Map(), ended=new Set();
 self.addEventListener('install',e=>e.waitUntil(self.skipWaiting()));
 self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));
 function validSid(s){return typeof s==='string'&&/^[0-9a-f-]{36}$/i.test(s)}
-self.addEventListener('message',e=>{const d=e.data||{};if(!validSid(d.sid)||!e.source?.url||!e.source.url.startsWith(ROOT.href))return;if(d.type==='kiss-start'&&typeof d.token==='string'&&d.token){ended.delete(d.sid);vaults.clear();sessions.set(d.sid,d.token);setKeep(d.sid,d.keep);e.ports[0]?.postMessage({ok:true});e.waitUntil?.(warmMeta(d.sid,d.token).catch(()=>{}))}else if(d.type==='kiss-end'){ended.add(d.sid);if(ended.size>256)ended.delete(ended.values().next().value);sessions.delete(d.sid);keeps.delete(d.sid);metas.delete(d.sid);clearSessionCache(d.sid)}});
+self.addEventListener('message',e=>{const d=e.data||{};if(!validSid(d.sid)||!e.source?.url||!e.source.url.startsWith(ROOT.href))return;if(d.type==='kiss-start'&&typeof d.token==='string'&&d.token){ended.delete(d.sid);vaults.clear();sessions.set(d.sid,d.token);setKeep(d.sid,d.keep);if(d.later)awaitLists(d.token);
+ const port=e.ports[0];e.waitUntil?.((async()=>{port?.postMessage({ok:true,have:!!(d.ask&&d.keep===true&&await diskRead(d.token,'index.html',''))})})())}
+ else if(d.type==='kiss-lists'&&sessions.has(d.sid)){takeLists(sessions.get(d.sid),d.lists,d.at);e.waitUntil?.(Promise.allSettled([warmMeta(d.sid,sessions.get(d.sid)),renew(d.sid,sessions.get(d.sid))]))}else if(d.type==='kiss-end'){ended.add(d.sid);if(ended.size>256)ended.delete(ended.values().next().value);sessions.delete(d.sid);keeps.delete(d.sid);metas.delete(d.sid);clearSessionCache(d.sid)}});
 // A phone may put this worker to sleep and answer slowly when it wakes: ask the login page again before giving up.
 async function recover(sid){let t=null;for(let i=0;i<3&&!t&&!ended.has(sid);i++)t=await ask(sid);return t}
 async function ask(sid){if(ended.has(sid))return null;if(sessions.has(sid))return sessions.get(sid);if(pending.has(sid))return pending.get(sid);const task=(async()=>{const clients=await self.clients.matchAll({type:'window',includeUncontrolled:true});const pages=clients.filter(c=>c.url.startsWith(ROOT.href)&&!c.url.includes('/app/'));if(!pages.length)return null;return new Promise(resolve=>{let remaining=pages.length,done=false;const ports=[];const finish=(t,keep)=>{if(done)return;done=true;clearTimeout(timer);for(const p of ports)p.close();if(t&&!ended.has(sid)){sessions.set(sid,t);setKeep(sid,keep)}resolve(ended.has(sid)?null:t)};const timer=setTimeout(()=>finish(null),1600);for(const c of pages){const mc=new MessageChannel();ports.push(mc.port1);mc.port1.onmessage=e=>{if(typeof e.data?.token==='string'&&e.data.token)finish(e.data.token,e.data.keep);else if(--remaining===0)finish(null)};c.postMessage({type:'kiss-token-request',sid},[mc.port2])}})})();pending.set(sid,task);try{return await task}finally{pending.delete(sid)}}
@@ -15,8 +17,8 @@ function response(body,status,type='text/plain; charset=utf-8'){return new Respo
 
 // Pictures and styles stay on this device between visits, encrypted (AES-GCM) with a key made from the access key:
 // without the access key they cannot be read. Only when "remember on this device" is on; forgetting the key deletes them.
-// The catalogue (wardrobe.json) and the pages themselves are never stored here.
-const DISK='moth-lamp-store.', DISK_MAX=2500, keeps=new Set(), vaults=new Map(), checking=new Set();
+// So does the page itself (index.html); the catalogue (wardrobe.json) is never stored here.
+const DISK='moth-lamp-store.', DISK_MAX=4000, keeps=new Set(), vaults=new Map(), checking=new Set();
 function setKeep(sid,k){if(k===true)keeps.add(sid);else keeps.delete(sid)}
 const hex=b=>[...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join('');
 function vault(t){let v=vaults.get(t);if(!v){v=(async()=>{const enc=new TextEncoder(),base=await crypto.subtle.importKey('raw',enc.encode(t),'HKDF',false,['deriveKey']);
@@ -50,9 +52,14 @@ async function pour(url,headers,seen,quiet=GIVE_UP){const stop=new AbortControll
 // GitHub has two doors: the API, which may be very slow, and the file server, many times faster. A folder listing from the API
 // carries a personal link to the file server for every file in it; such a link lives for less than a minute.
 const LINK_AGE=40000, doors=new Map();let shut=0, knocks=0;
-function folder(t,dir,age=LINK_AGE){const key=t+'|'+dir,h=doors.get(key);if(h&&(h.busy||Date.now()-h.at<age))return h.job;
+const names=l=>{const o={};l.forEach(x=>o[x.name]={sha:x.sha,url:x.type==='file'&&x.download_url||''});return o};
+// The login page asks for the first two listings itself while it checks the key, and hands them over.
+const coming=new Map(), FIRST=['','thumbs/t'];
+function awaitLists(t){let go;const p=new Promise(r=>go=r);p.go=go;coming.set(t,p);setTimeout(()=>{if(coming.get(t)===p)coming.delete(t);go()},15000)}
+function takeLists(t,lists,at){for(const d of FIRST)if(Array.isArray(lists?.[d]))doors.set(t+'|'+d,{busy:false,at:+at||0,job:Promise.resolve(names(lists[d]))});const p=coming.get(t);coming.delete(t);p?.go()}
+function folder(t,dir,age=LINK_AGE){const c=FIRST.includes(dir)&&coming.get(t);if(c)return c.then(()=>folder(t,dir,age));const key=t+'|'+dir,h=doors.get(key);if(h&&(h.busy||Date.now()-h.at<age))return h.job;
  const slot={busy:true,at:Date.now()};doors.set(key,slot);if(doors.size>80)doors.delete(doors.keys().next().value);
- slot.job=getJson(t,REPO.slice(0,-1)+(dir?'/'+dir:''),'application/vnd.github+json').then(l=>{const o={};if(!Array.isArray(l))throw 0;l.forEach(x=>o[x.name]={sha:x.sha,url:x.type==='file'&&x.download_url||''});slot.at=Date.now();slot.busy=false;return o})
+ slot.job=getJson(t,REPO.slice(0,-1)+(dir?'/'+dir:''),'application/vnd.github+json').then(l=>{if(!Array.isArray(l))throw 0;const o=names(l);slot.at=Date.now();slot.busy=false;return o})
   .catch(()=>{if(doors.get(key)===slot)doors.delete(key);return null});return slot.job}
 const blobSha=async d=>{const h=new TextEncoder().encode('blob '+d.length+'\0'),u=new Uint8Array(h.length+d.length);u.set(h);u.set(d,h.length);return hex(await crypto.subtle.digest('SHA-1',u))};
 // Through the fast door; null: it did not work out, use the API.
@@ -98,6 +105,9 @@ const news=async(sid,t)=>{const [o,i]=await Promise.all([root(sid,t),packIndex(s
  return kept(sid,t,'news',o.images+o.heroes,async()=>{const j=await getJson(t,REPO.replace(/contents\/$/,'compare/'+i.base+'...main?per_page=1'),'application/vnd.github+json'),x={};
   if(!j.files||j.files.length>=300){for(const d of ['images','heroes?recursive=1']){const q=await getJson(t,TREE+':'+d,'application/vnd.github+json');if(q.truncated)throw 0;q.tree.forEach(f=>x[d.slice(0,6)+'/'+f.path]=f.sha)}return x}
   j.files.forEach(f=>{x[f.filename]=f.status==='removed'?'':f.sha;if(f.previous_filename)x[f.previous_filename]=''});return x})};
+// Pictures do not wait for the news: the index kept from the last visit will do until it comes.
+const indexSoon=async(sid,t)=>{const m=metas.get(sid);if(m?.rootOk||!keeps.has(sid))return packIndex(sid,t);const p=packIndex(sid,t);
+ if(!m?.early){const r=diskRead(t,'thumbs/__2index','').then(x=>x?JSON.parse(new TextDecoder().decode(x.body)):null).catch(()=>null);metas.get(sid).early=r}return await metas.get(sid).early||p};
 // what the file's sha is now, '' when it is not known
 const shaNow=async(sid,t,path)=>{const [i,n]=await Promise.all([packIndex(sid,t),news(sid,t)]);return !n?'':path in n?n[path]:i?.x[path]?.[3]||''};
 function warmMeta(sid,t){folder(t,'thumbs/t');return news(sid,t)}
@@ -105,7 +115,7 @@ const kind=b=>b[0]===0x52?'image/webp':b[0]===0x89?'image/png':b[0]===0x47?'imag
 let asked=[],timer=0;
 // null: this file has to be fetched directly
 async function fromPack(sid,t,path){
- const [idx,now]=await Promise.all([capped(packIndex(sid,t),25000),capped(news(sid,t),25000)]),e=idx&&idx.x[path];
+ const pic=/^images\//.test(path),[idx,now]=await Promise.all([capped(pic?indexSoon(sid,t):packIndex(sid,t),25000),capped(news(sid,t),pic&&keeps.has(sid)?1200:25000)]),e=idx&&idx.x[path];
  if(!e||now&&path in now&&now[path]!==e[3]||!now&&!/^images\//.test(path))return null;
  const run=packs.get(sid+'|'+e[0]);if(run)return run.want(path);
  return new Promise(resolve=>{asked.push({sid,t,path,pack:e[0],idx:idx.x,now,resolve});if(!timer)timer=setTimeout(share,30)})}
@@ -167,11 +177,26 @@ async function asset(sid,t,path,{force=false,warm=false,orig=false,ver='',bg=nul
  inflight.set(key,job);
  try{return await job}finally{if(inflight.get(key)===job)inflight.delete(key)}
 }
+// The page opens from the copy kept on this device. Whether there is a newer one is asked behind its back; the new page
+// replaces the old one only when all its styles and scripts are here too, so the next visit does not wait for anything.
+const renewing=new Map();
+function renew(sid,t){if(!keeps.has(sid))return Promise.resolve();if(renewing.has(sid))return renewing.get(sid);
+ const job=(async()=>{const o=await root(sid,t),sha=o?.['index.html'];if(!sha)return;const old=await diskRead(t,'index.html','');if(old&&bare(old.etag)===sha)return;
+  const seen=readMemory(sid+'|index.html'),page=seen&&bare(seen.etag)===sha?seen:await download(t,'index.html');if(page.status!==200||typeof page.body!=='string')return;
+  const need=new Map(),want=(p,v)=>need.set(p,(need.get(p)||new Set()).add(v)),idx=await packIndex(sid,t);let v='';
+  for(const [,p,q] of page.body.matchAll(/["'](heroes\/[\w\/.-]+\.(?:js|css))\?v=(\w+)/g)){want(p,q);if(p==='heroes/x/core.js')v=q}
+  if(v&&idx)for(const p in idx.x)if(/^t\//.test(idx.x[p][0]))want(p,v);
+  await Promise.all([...need].map(async([p,vs])=>{const last=await diskRead(t,p,'last'),now=await shaNow(sid,t,p);let f=last&&now&&bare(last.etag)===now?last:await fromPack(sid,t,p)||await download(t,p);
+   if(f.status!==200)throw 0;for(const q of [...vs,'last'])if(f!==last||q!=='last')await diskWrite(sid,t,p,q,f)}));
+  if(ended.has(sid))return;await diskWrite(sid,t,'index.html','',{...page,etag:sha});
+  if(old)for(const c of await self.clients.matchAll({type:'window',includeUncontrolled:true}))if(c.url.includes('/app/'+sid+'/'))c.postMessage({type:'moth-new'})})().catch(()=>{}).finally(()=>renewing.delete(sid));
+ renewing.set(sid,job);return job}
 async function serve(sid,path,req,bg){
  const t=await recover(sid);if(!t)return response('Закрытый гардероб. Вернись на страницу входа.',401);
  if(!allowed(path))return response('Not found',404);
  const q=new URL(req.url).searchParams,force=q.has('r'),orig=q.has('orig');
- if(path==='index.html'||path==='wardrobe.json'){if(path==='index.html')folder(t,'',15000);bg?.(warmMeta(sid,t))}
- return asResponse(await asset(sid,t,path,{force,orig,ver:q.get('v')||'',bg}));
+ if(path==='index.html'&&!force&&keeps.has(sid)){const old=await diskRead(t,path,'');if(old){bg?.(renew(sid,t));return asResponse(old)}}
+ if(path==='index.html'){folder(t,'',15000);bg?.(warmMeta(sid,t))}
+ const x=await asset(sid,t,path,{force,orig,ver:q.get('v')||'',bg});if(path==='index.html'&&x.status===200)bg?.(sleep(4000).then(()=>renew(sid,t)));return asResponse(x);
 }
 self.addEventListener('fetch',e=>{const u=new URL(e.request.url);if(u.origin!==ROOT.origin||!u.pathname.startsWith(ROOT.pathname+'app/'))return;const tail=u.pathname.slice((ROOT.pathname+'app/').length),slash=tail.indexOf('/');if(slash<0)return;const sid=tail.slice(0,slash);if(!validSid(sid))return;let path;try{path=decodeURIComponent(tail.slice(slash+1))||'index.html'}catch{return e.respondWith(response('Bad path',400))}let done;e.waitUntil(new Promise(r=>done=r));const jobs=[],answer=serve(sid,path,e.request,p=>jobs.push(p));e.respondWith(answer);answer.catch(()=>{}).then(()=>Promise.allSettled(jobs)).then(done);});

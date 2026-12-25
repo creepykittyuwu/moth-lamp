@@ -13,17 +13,24 @@ navigator.serviceWorker?.addEventListener('message',supply);
 $('nielle').addEventListener('error',()=>{$('nielle').hidden=true;$('nielle').parentElement.classList.add('noart')});
 document.querySelector('.couple').addEventListener('error',e=>e.currentTarget.hidden=true);
 $('reveal').onclick=()=>{const field=$('token');field.type=field.type==='password'?'text':'password';$('reveal').setAttribute('aria-label',field.type==='password'?'Показать ключ':'Скрыть ключ')};
+// The key is checked by asking for the list of files; the lists are handed to the worker, so nothing is asked twice.
 async function check(t){
- const r=await fetch('https://api.github.com/repos/'+REPO+'/contents/wardrobe.json',{headers:{...authHeaders(t),Accept:'application/vnd.github.object+json'},cache:'no-store',referrerPolicy:'no-referrer'});
+ const get=dir=>fetch('https://api.github.com/repos/'+REPO+'/contents'+dir,{headers:{...authHeaders(t),Accept:'application/vnd.github+json'},cache:'no-store',referrerPolicy:'no-referrer'});
+ const code=get('/thumbs/t').then(r=>r.ok?r.json():null).catch(()=>null),r=await get(''),at=Date.now();
  if(!r.ok){const e=Error(r.status===401?'Ключ недействителен или истёк. Введи новый.':r.status===403||r.status===404?'Нет доступа. Проверь ключ и права Contents для закрытого хранилища.':'GitHub HTTP '+r.status);e.httpStatus=r.status;throw e}
- const d=await r.json();if(d.type!=='file'||!d.sha||d.name!=='wardrobe.json')throw Error('Каталог не найден')
+ const d=await r.json();if(!Array.isArray(d)||!d.some(x=>x.name==='wardrobe.json'))throw Error('Каталог не найден');
+ return {at,lists:{'':d,'thumbs/t':await code}}
 }
 async function register(){if(!navigator.serviceWorker)throw Error('Для входа нужен современный браузер и HTTPS.');await navigator.serviceWorker.register(new URL('sw.js',root),{scope:root.pathname});const ready=await navigator.serviceWorker.ready;return ready.active}
 function endSession(){if(sid)worker?.postMessage({type:'kiss-end',sid});token='';sid='';try{sessionStorage.removeItem(CONFIG)}catch{}}
-async function open(t,keep){
- const [,readyWorker]=await Promise.all([check(t),register()]);worker=readyWorker;sid=crypto.randomUUID();token=t;kept=!!keep;
+async function open(t,keep,automatic){
+ const asked=check(t);asked.catch(()=>{});worker=await register();const mine=sid=crypto.randomUUID();token=t;kept=!!keep;
  sessionStorage.setItem(CONFIG,JSON.stringify({u:'creepykittyuwu',r:'moth-tea',t}));
- const mc=new MessageChannel();await new Promise((resolve,reject)=>{const timeout=setTimeout(()=>{mc.port1.close();reject(Error('Не удалось открыть защищённый сеанс'))},8000);mc.port1.onmessage=e=>{clearTimeout(timeout);mc.port1.close();e.data?.ok?resolve():reject(Error('Ошибка сеанса'))};worker.postMessage({type:'kiss-start',sid,token:t,keep:kept},[mc.port2])});
+ const mc=new MessageChannel(),have=await new Promise((resolve,reject)=>{const timeout=setTimeout(()=>{mc.port1.close();reject(Error('Не удалось открыть защищённый сеанс'))},8000);mc.port1.onmessage=e=>{clearTimeout(timeout);mc.port1.close();e.data?.ok?resolve(e.data.have===true):reject(Error('Ошибка сеанса'))};worker.postMessage({type:'kiss-start',sid,token:t,keep:kept,later:true,ask:!!automatic},[mc.port2])});
+ const hand=x=>{if(sid===mine)worker?.postMessage({type:'kiss-lists',sid:mine,...x})};
+ // The page kept on this device can only be read with the right key: it opens at once, and the key is checked meanwhile.
+ if(have)asked.then(hand,e=>{if(e.httpStatus===401&&sid===mine){forgetKey();showLogin();status(e.message)}});
+ else hand(await asked);
  if(keep&&!rememberKey(t))alert('Вход выполнен, но браузер не разрешил сохранить ключ. В следующий раз его придётся ввести заново.');
  if(!keep&&!forgetKey())alert('Не удалось удалить ранее сохранённый ключ. При необходимости очисти данные сайта в браузере.');
  $('app').src=new URL('app/'+sid+'/index.html',root).href;$('login').hidden=true;$('workspace').hidden=false;$('token').value='';$('token').type='password';$('reveal').setAttribute('aria-label','Показать ключ');status('');syncRemember()
@@ -31,7 +38,7 @@ async function open(t,keep){
 async function signIn(t,keep,automatic=false){
  if(busy)return;busy=true;$('enter').disabled=true;$('remember').disabled=true;$('forget').disabled=true;$('token').disabled=true;
  status(automatic?'Открываем твой гардероб…':'Проверяем доступ…');
- try{await open(t,keep)}
+ try{await open(t,keep,automatic)}
  catch(err){endSession();if(err.httpStatus===401&&savedKey()===t){forgetKey();$('remember').checked=false;$('token').value='';}else if(automatic&&savedKey()===t){$('token').value=t;$('token').type='password';}
  status(err.message||'Не удалось подключиться');syncRemember()}
  finally{busy=false;$('enter').disabled=false;$('remember').disabled=false;$('forget').disabled=false;$('token').disabled=false}
