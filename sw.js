@@ -5,7 +5,9 @@ self.addEventListener('install',e=>e.waitUntil(self.skipWaiting()));
 self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));
 function validSid(s){return typeof s==='string'&&/^[0-9a-f-]{36}$/i.test(s)}
 self.addEventListener('message',e=>{const d=e.data||{};if(!validSid(d.sid)||!e.source?.url||!e.source.url.startsWith(ROOT.href))return;if(d.type==='kiss-start'&&typeof d.token==='string'&&d.token){ended.delete(d.sid);vaults.clear();sessions.set(d.sid,d.token);setKeep(d.sid,d.keep);e.ports[0]?.postMessage({ok:true})}else if(d.type==='kiss-end'){ended.add(d.sid);if(ended.size>256)ended.delete(ended.values().next().value);sessions.delete(d.sid);keeps.delete(d.sid);clearSessionCache(d.sid)}});
-async function recover(sid){if(ended.has(sid))return null;if(sessions.has(sid))return sessions.get(sid);if(pending.has(sid))return pending.get(sid);const task=(async()=>{const clients=await self.clients.matchAll({type:'window',includeUncontrolled:true});const pages=clients.filter(c=>c.url.startsWith(ROOT.href)&&!c.url.includes('/app/'));if(!pages.length)return null;return new Promise(resolve=>{let remaining=pages.length,done=false;const ports=[];const finish=(t,keep)=>{if(done)return;done=true;clearTimeout(timer);for(const p of ports)p.close();if(t&&!ended.has(sid)){sessions.set(sid,t);setKeep(sid,keep)}resolve(ended.has(sid)?null:t)};const timer=setTimeout(()=>finish(null),1600);for(const c of pages){const mc=new MessageChannel();ports.push(mc.port1);mc.port1.onmessage=e=>{if(typeof e.data?.token==='string'&&e.data.token)finish(e.data.token,e.data.keep);else if(--remaining===0)finish(null)};c.postMessage({type:'kiss-token-request',sid},[mc.port2])}})})();pending.set(sid,task);try{return await task}finally{pending.delete(sid)}}
+// A phone may put this worker to sleep and answer slowly when it wakes: ask the login page again before giving up.
+async function recover(sid){let t=null;for(let i=0;i<3&&!t&&!ended.has(sid);i++)t=await ask(sid);return t}
+async function ask(sid){if(ended.has(sid))return null;if(sessions.has(sid))return sessions.get(sid);if(pending.has(sid))return pending.get(sid);const task=(async()=>{const clients=await self.clients.matchAll({type:'window',includeUncontrolled:true});const pages=clients.filter(c=>c.url.startsWith(ROOT.href)&&!c.url.includes('/app/'));if(!pages.length)return null;return new Promise(resolve=>{let remaining=pages.length,done=false;const ports=[];const finish=(t,keep)=>{if(done)return;done=true;clearTimeout(timer);for(const p of ports)p.close();if(t&&!ended.has(sid)){sessions.set(sid,t);setKeep(sid,keep)}resolve(ended.has(sid)?null:t)};const timer=setTimeout(()=>finish(null),1600);for(const c of pages){const mc=new MessageChannel();ports.push(mc.port1);mc.port1.onmessage=e=>{if(typeof e.data?.token==='string'&&e.data.token)finish(e.data.token,e.data.keep);else if(--remaining===0)finish(null)};c.postMessage({type:'kiss-token-request',sid},[mc.port2])}})})();pending.set(sid,task);try{return await task}finally{pending.delete(sid)}}
 const mime={html:'text/html; charset=utf-8',js:'application/javascript; charset=utf-8',css:'text/css; charset=utf-8',json:'application/json; charset=utf-8',png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',webp:'image/webp',gif:'image/gif',svg:'image/svg+xml',mp3:'audio/mpeg',ogg:'audio/ogg',wav:'audio/wav',woff2:'font/woff2',ico:'image/x-icon'};
 function allowed(path){return /^(?:index\.html|archive\.html|classic\.html|wardrobe\.json|music\.json|[\w-]+\.(?:js|css|json)|(?:images|thumbs|heroes|music)\/[\w./%() -]+)$/i.test(path)&&!path.split('/').some(s=>s==='.'||s==='..'||!s)}
 function patch(s){return s.replace(/localStorage\.(getItem|setItem|removeItem)\('wdg'/g,(_,m)=>"sessionStorage."+m+"('"+CONFIG+"'").replace(/localStorage\.(getItem|setItem|removeItem)\('(wd|wdd|wdp|wdt|wdb)'/g,(_,m,k)=>"localStorage."+m+"('wardrobe.creepykittyuwu.moth-tea."+k+"'").replace("const IDB_N='wardrobe:'+location.pathname.replace(/index\\.html$/,'')","const IDB_N='wardrobe.creepykittyuwu.moth-tea.db'");}
@@ -36,10 +38,17 @@ async function diskWrite(sid,t,path,ver,x){try{if(!keeps.has(sid)||ended.has(sid
 // A stored copy is shown at once; whether it is still current is asked quietly afterwards (an unchanged file costs nothing).
 function recheck(sid,t,path,ver,old){const key=sid+'|'+path;if(Date.now()-old.at<(/^images\//i.test(path)?24*60:10)*60*1000||checking.has(key))return null;checking.add(key);
  return schedule(async()=>{if(ended.has(sid)||sessions.get(sid)!==t)return;let x=old.etag?await download(t,path,old.etag).catch(()=>null):null;
-  if(!x)x=await download(t,path);if(x.status===304)x={...old};else if(x.status!==200)return;else saveMemory(key,x,ttl(path));await diskWrite(sid,t,path,ver,x)},4).catch(()=>{}).finally(()=>checking.delete(key))}
+  if(!x)x=await download(t,path);if(x.status===304)x={...old};else if(x.status!==200)return;else saveMemory(key,x,ttl(path));await diskWrite(sid,t,path,ver,x)},5).catch(()=>{}).finally(()=>checking.delete(key))}
+// One lost answer must not leave a hole in the page: a stalled, refused or failed request is asked again.
+const GIVE_UP=20000, PAUSE=[500,1500,4000], sleep=ms=>new Promise(r=>setTimeout(r,ms));
 async function download(t,path,etag){
+ for(let i=0;;i++){let v=null;
+  try{v=await once(t,path,etag)}catch(e){if(i>=PAUSE.length)throw e}
+  if(v&&(i>=PAUSE.length||!(v.status===403||v.status===429||v.status>=500)))return v;
+  await sleep(PAUSE[i])}}
+async function once(t,path,etag){
  const headers={Authorization:'Bearer '+t,Accept:'application/vnd.github.raw+json'};if(etag)headers['If-None-Match']=etag;
- const r=await fetch(REPO+path.split('/').map(encodeURIComponent).join('/'),{headers,cache:'no-store',referrerPolicy:'no-referrer'});
+ const r=await fetch(REPO+path.split('/').map(encodeURIComponent).join('/'),{headers,cache:'no-store',referrerPolicy:'no-referrer',signal:AbortSignal.timeout(/\.json$/i.test(path)?90000:GIVE_UP)});
  if(etag&&r.status===304)return {status:304};
  if(!r.ok)return {body:'GitHub HTTP '+r.status,status:r.status,type:'text/plain; charset=utf-8',bytes:0};
  const ext=path.split('.').pop().toLowerCase(),type=mime[ext]||'application/octet-stream';
@@ -57,7 +66,7 @@ function readMemory(key){const v=memory.get(key);if(!v)return null;if(Date.now()
 function saveMemory(key,v,age){if(!age||v.bytes>MAX_ENTRY)return;drop(key);memory.set(key,{...v,expires:Date.now()+age});used+=v.bytes;while(used>MAX_BYTES||memory.size>MAX_ENTRIES)drop(memory.keys().next().value)}
 function schedule(fn,priority){return new Promise((resolve,reject)=>{wait.push({fn,priority,resolve,reject});wait.sort((a,b)=>a.priority-b.priority);pump()})}
 function pump(){while(active<14&&wait.length){const job=wait.shift();active++;Promise.resolve().then(job.fn).then(job.resolve,job.reject).finally(()=>{active--;pump()})}}
-function priority(path){return /\.html$/i.test(path)?0:/\.(?:js|css|json)$/i.test(path)?1:2}
+function priority(path){return /\.html$/i.test(path)?0:/\.(?:js|css|json|woff2)$/i.test(path)?1:/^heroes\//i.test(path)?2:3}
 function asResponse(v){return response(v.body,v.status,v.type)}
 async function asset(sid,t,path,{force=false,warm=false,ver='',bg=null}={}){
  const key=sid+'|'+path,age=ttl(path);
@@ -73,7 +82,7 @@ async function asset(sid,t,path,{force=false,warm=false,ver='',bg=null}={}){
    if(storable(path,ver)){const w=diskWrite(sid,t,path,ver,v);bg?.(w)}
    saveMemory(key,v,age);return v;
   }catch{return {body:'Не удалось загрузить файл',status:502,type:'text/plain; charset=utf-8',bytes:0}}
- },warm?3:priority(path));
+ },warm?4:priority(path));
  const job=(async()=>{if(!force&&keeps.has(sid)&&storable(path,ver)){const old=await diskRead(t,path,ver);if(old&&!ended.has(sid)&&sessions.get(sid)===t){saveMemory(key,old,age);const c=recheck(sid,t,path,ver,old);if(c)bg?.(c);return old}}return net()})();
  inflight.set(key,job);
  try{return await job}finally{if(inflight.get(key)===job)inflight.delete(key)}
